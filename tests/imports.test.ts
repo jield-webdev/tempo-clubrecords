@@ -276,8 +276,112 @@ describe('Versioned imports', () => {
     expect((await one(d, 'SELECT team_code FROM uploads LIMIT 1'))!.team_code).toBe('99-999');
   });
 });
+describe('LENEX error diagnostics', () => {
+  it('locates a failed result in the original compressed XML, with programme and series', async () => {
+    const d = await db();
+    const xml = fixture({ time: 'invalid' })
+      .toString()
+      .replace('<EVENT eventid="1" number="1"', '<EVENT eventid="1" number="7"')
+      .replace('</EVENT>', '<HEATS><HEAT heatid="42" number="3"/></HEATS></EVENT>')
+      .replace('<RESULT resultid="1"', '<RESULT heatid="42" lane="5" resultid="1"')
+      .replaceAll('><', '>\r\n<');
+    const error = await importLenex(
+      d,
+      Buffer.from(zipSync({ 'meet.lef': strToU8(xml) })),
+      'meet.lxf',
+    ).then(
+      () => {
+        throw new Error('Expected import to fail');
+      },
+      (error: Error) => error,
+    );
+    for (const detail of [
+      'Geldige tijd ontbreekt',
+      'Bestand meet.lxf',
+      'Testwedstrijd',
+      'Sessie 1',
+      'programma 7',
+      'eventid=1',
+      'ronde=TIM',
+      'serie 3',
+      'heatid=42',
+      'baan 5',
+      'Test Zwemmer',
+    ]) {
+      expect(error.message).toContain(detail);
+    }
+    const start = xml.indexOf('<RESULT heatid=');
+    expect(error.message).toContain(`Regel ${xml.slice(0, start).split('\r\n').length}, kolom 1`);
+    expect(error.message).toContain(
+      xml.slice(start, xml.indexOf('</RESULT>', start) + '</RESULT>'.length),
+    );
+    expect(error.cause).toBeInstanceOf(Error);
+    expect((await one(d, 'SELECT COUNT(*) n FROM uploads'))!.n).toBe(0);
+  });
+
+  it.each([
+    {
+      file: fixture({ stroke: 'INVALID' }),
+      reason: 'Onbekende zwemslag',
+      snippet: '<SWIMSTYLE distance="50" relaycount="1" stroke="INVALID"/>',
+    },
+    {
+      file: fixture({ split: 'invalid' }),
+      reason: 'Ongeldige tussentijd',
+      snippet: '<SPLIT distance="25" swimtime="invalid"/>',
+    },
+    {
+      file: fixture({ date: '2026-02-30' }),
+      reason: 'Ongeldige sessiedata',
+      snippet: '<SESSION date="2026-02-30"',
+    },
+    {
+      file: Buffer.from(
+        fixture().toString().replace('birthdate="2010-12-06"', 'birthdate="invalid"'),
+      ),
+      reason: 'Onvolledige zwemmergegevens',
+      snippet: '<ATHLETE athleteid="1"',
+    },
+    {
+      file: Buffer.from(
+        fixture().toString().replace('</EVENTS>', '<EVENT eventid="1" number="8"/></EVENTS>'),
+      ),
+      reason: 'dubbel eventid',
+      snippet: '<EVENT eventid="1" number="8"/>',
+    },
+  ])('includes the relevant source node for $reason', async ({ file, reason, snippet }) => {
+    const d = await db();
+    const error = await importLenex(d, file, 'bad.lef').then(
+      () => {
+        throw new Error('Expected import to fail');
+      },
+      (error: Error) => error,
+    );
+    expect(error.message).toContain(reason);
+    expect(error.message).toContain('Testwedstrijd');
+    expect(error.message).toContain('LENEX-fragment');
+    expect(error.message).toContain(snippet);
+    if (reason === 'dubbel eventid') expect(error.message).toContain('programma 8');
+  });
+
+  it('gives a line, column and source excerpt for malformed XML', () => {
+    expect(() => decodeLenex(Buffer.from('<LENEX>\n<MEETS></WRONG>\n</LENEX>'))).toThrow(
+      /Ongeldige XML:.*regel 2, kolom.*\nLENEX-fragment:.*<MEETS><\/WRONG>/,
+    );
+  });
+
+  it('bounds long source excerpts', async () => {
+    const d = await db();
+    const file = Buffer.from(
+      fixture({ time: 'invalid' })
+        .toString()
+        .replace('<RESULT resultid=', `<RESULT comment="${'x'.repeat(2000)}" resultid=`),
+    );
+    await expect(importLenex(d, file, 'long.lef')).rejects.toThrow('… [afgekapt]');
+  });
+});
 describe('Relays', () => {
-  function relayFile(incomplete = false) {
+  function relayFile(incomplete = false, positionAttribute = 'number') {
     const members = Array.from(
       { length: 4 },
       (_, i) =>
@@ -285,22 +389,69 @@ describe('Relays', () => {
     ).join('');
     const positions = Array.from(
       { length: incomplete ? 3 : 4 },
-      (_, i) => `<RELAYPOSITION order="${i + 1}" athleteid="${i + 1}"/>`,
+      (_, i) => `<RELAYPOSITION ${positionAttribute}="${i + 1}" athleteid="${i + 1}"/>`,
     ).join('');
     return Buffer.from(
       `<LENEX version="3.0"><MEETS><MEET number="77" name="Relay" nation="NED" city="Valkenswaard" course="LCM"><SESSIONS><SESSION date="2026-10-10" number="1"><EVENTS><EVENT eventid="1" number="1" gender="X"><SWIMSTYLE distance="50" relaycount="4" stroke="FREE"/></EVENT></EVENTS></SESSION></SESSIONS><CLUBS><CLUB code="13-036"><ATHLETES>${members}</ATHLETES><RELAYS><RELAY number="1" gender="X"><RESULTS><RESULT eventid="1" resultid="55" swimtime="00:02:00.00"><RELAYPOSITIONS>${positions}</RELAYPOSITIONS></RESULT></RESULTS></RELAY></RELAYS></CLUB></CLUBS></MEET></MEETS></LENEX>`,
     );
   }
-  it('uses leg distance, keeps all members, and classifies by the oldest youth swimmer', async () => {
+  it.each(['number', 'order'])(
+    'imports relay positions using %s and classifies by the oldest youth swimmer',
+    async (attribute) => {
+      const d = await db();
+      await importLenex(d, relayFile(false, attribute), 'relay.xml');
+      const rows = (await records(d, { type: 'relay' })).rows;
+      expect(rows).toHaveLength(2);
+      expect(rows[0].event).toBe('4 × 50m Vrije slag');
+      expect(rows[0].members).toHaveLength(4);
+      expect(rows[0].members).toMatchObject([
+        { position: 1, name: 'Team0 Tempo' },
+        { position: 2, name: 'Team1 Tempo' },
+        { position: 3, name: 'Team2 Tempo' },
+        { position: 4, name: 'Team3 Tempo' },
+      ]);
+      expect(rows.map((r) => r.category_code)).toContain('AGE_16');
+      expect(rows[0].gender).toBe('X');
+    },
+  );
+  it('prefers number over a conflicting legacy order', async () => {
     const d = await db();
-    await importLenex(d, relayFile(), 'relay.xml');
-    const rows = (await records(d, { type: 'relay' })).rows;
-    expect(rows).toHaveLength(2);
-    expect(rows[0].event).toBe('4 × 50m Vrije slag');
-    expect(rows[0].members).toHaveLength(4);
-    expect(rows.map((r) => r.category_code)).toContain('AGE_16');
-    expect(rows[0].gender).toBe('X');
+    const file = Buffer.from(
+      relayFile()
+        .toString()
+        .replaceAll('<RELAYPOSITION number=', '<RELAYPOSITION order="4" number='),
+    );
+    await importLenex(d, file, 'relay.xml');
+    expect(
+      (await all(d, 'SELECT position FROM relay_members ORDER BY position')).map(
+        (row) => row.position,
+      ),
+    ).toEqual([1, 2, 3, 4]);
   });
+  it.each(['number', 'order'])(
+    'identifies an unknown swimmer using position %s',
+    async (attribute) => {
+      const d = await db();
+      const file = Buffer.from(
+        relayFile(false, attribute)
+          .toString()
+          .replace(
+            `<RELAYPOSITION ${attribute}="2" athleteid="2"/>`,
+            `<RELAYPOSITION ${attribute}="2" athleteid="99"/>`,
+          ),
+      );
+      const error = await importLenex(d, file, 'relay.xml').then(
+        () => {
+          throw new Error('Expected import to fail');
+        },
+        (error: Error) => error,
+      );
+      expect(error.message).toContain('Onbekende estafettezwemmer 99');
+      expect(error.message).toContain('programma 1');
+      expect(error.message).toContain('Estafettepositie 2 (athleteid=99)');
+      expect(error.message).toContain(`<RELAYPOSITION ${attribute}="2" athleteid="99"/>`);
+    },
+  );
   it('stores incomplete teams without guessing record eligibility', async () => {
     const d = await db();
     const summary = await importLenex(d, relayFile(true), 'incomplete.xml');
